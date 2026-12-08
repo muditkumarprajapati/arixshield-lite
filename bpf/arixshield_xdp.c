@@ -46,9 +46,12 @@ enum cfg_idx {
 
 struct rate_state {
     __u64 window_start_ns;
+    __u64 total_pkts;
+    __u64 dropped_pkts;
     __u32 udp_count;
     __u32 syn_count;
     __u32 icmp_count;
+    __u32 pad;
 };
 
 struct {
@@ -165,6 +168,32 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
 
     __u32 src_ip = ip->saddr;
 
+    __u64 now = bpf_ktime_get_ns();
+    struct rate_state *st = bpf_map_lookup_elem(&rate_map, &src_ip);
+    struct rate_state new_st = {
+        .window_start_ns = now,
+        .total_pkts = 0,
+        .dropped_pkts = 0,
+        .udp_count = 0,
+        .syn_count = 0,
+        .icmp_count = 0,
+        .pad = 0,
+    };
+
+    if (!st) {
+        bpf_map_update_elem(&rate_map, &src_ip, &new_st, BPF_ANY);
+        st = bpf_map_lookup_elem(&rate_map, &src_ip);
+    } else if (now - st->window_start_ns >= NS_PER_SEC) {
+        st->window_start_ns = now;
+        st->udp_count = 0;
+        st->syn_count = 0;
+        st->icmp_count = 0;
+    }
+
+    if (st) {
+        __sync_fetch_and_add(&st->total_pkts, 1);
+    }
+
     // 1. ACL Check (Whitelist / Blacklist)
     __u8 *acl = bpf_map_lookup_elem(&acl_map, &src_ip);
     if (acl) {
@@ -173,32 +202,15 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
             return XDP_PASS;
         }
         if (*acl == 2) {
+            if (st) __sync_fetch_and_add(&st->dropped_pkts, 1);
             inc_stat(STAT_DROPPED_BLACKLIST);
             return XDP_DROP;
         }
     }
 
-    __u64 now = bpf_ktime_get_ns();
-    struct rate_state *st = bpf_map_lookup_elem(&rate_map, &src_ip);
-    struct rate_state new_st = {
-        .window_start_ns = now,
-        .udp_count = 0,
-        .syn_count = 0,
-        .icmp_count = 0,
-    };
-
     if (!st) {
-        bpf_map_update_elem(&rate_map, &src_ip, &new_st, BPF_ANY);
-        st = bpf_map_lookup_elem(&rate_map, &src_ip);
-        if (!st) {
-            inc_stat(STAT_PASSED_PKTS);
-            return XDP_PASS;
-        }
-    } else if (now - st->window_start_ns >= NS_PER_SEC) {
-        st->window_start_ns = now;
-        st->udp_count = 0;
-        st->syn_count = 0;
-        st->icmp_count = 0;
+        inc_stat(STAT_PASSED_PKTS);
+        return XDP_PASS;
     }
 
     void *l4 = (void *)ip + (ip->ihl * 4);
@@ -218,12 +230,14 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
 
         // Drop invalid UDP length
         if (ulen < sizeof(*udp)) {
+            if (auto_mitigate) __sync_fetch_and_add(&st->dropped_pkts, 1);
             inc_stat(STAT_DROPPED_UDP);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
         // Drop common UDP amplification reflection vectors
         if (get_cfg_bool(CFG_BLOCK_AMP_PORTS, 1) == 1 && is_amp_src_port(sport)) {
+            if (auto_mitigate) __sync_fetch_and_add(&st->dropped_pkts, 1);
             inc_stat(STAT_DROPPED_UDP);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
@@ -233,6 +247,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         if (raknet_port > 0 && dport == (__u16)raknet_port) {
             __u8 *payload = (__u8 *)(udp + 1);
             if ((void *)(payload + 3) > data_end || !is_valid_raknet_pid(*payload)) {
+                if (auto_mitigate) __sync_fetch_and_add(&st->dropped_pkts, 1);
                 inc_stat(STAT_DROPPED_UDP);
                 auto_block_ip(src_ip, auto_mitigate);
                 return auto_mitigate ? XDP_DROP : XDP_PASS;
@@ -243,6 +258,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         __sync_fetch_and_add(&st->udp_count, 1);
         __u32 cur_udp = st->udp_count;
         if (cur_udp > udp_limit) {
+            if (auto_mitigate) __sync_fetch_and_add(&st->dropped_pkts, 1);
             inc_stat(STAT_DROPPED_UDP);
             auto_block_ip(src_ip, auto_mitigate);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
@@ -259,6 +275,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         // Drop Null scan, XMAS scan, SYN+FIN, SYN+RST
         __u8 flags = ((__u8 *)tcp)[13];
         if (flags == 0 || (tcp->fin && tcp->psh && tcp->urg) || (tcp->syn && tcp->fin) || (tcp->syn && tcp->rst)) {
+            if (auto_mitigate) __sync_fetch_and_add(&st->dropped_pkts, 1);
             inc_stat(STAT_DROPPED_SYN);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
@@ -268,6 +285,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
             __sync_fetch_and_add(&st->syn_count, 1);
             __u32 cur_syn = st->syn_count;
             if (cur_syn > syn_limit) {
+                if (auto_mitigate) __sync_fetch_and_add(&st->dropped_pkts, 1);
                 inc_stat(STAT_DROPPED_SYN);
                 auto_block_ip(src_ip, auto_mitigate);
                 return auto_mitigate ? XDP_DROP : XDP_PASS;
@@ -286,6 +304,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         __sync_fetch_and_add(&st->icmp_count, 1);
         __u32 cur_icmp = st->icmp_count;
         if (cur_icmp > icmp_limit) {
+            if (auto_mitigate) __sync_fetch_and_add(&st->dropped_pkts, 1);
             inc_stat(STAT_DROPPED_ICMP);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
         }

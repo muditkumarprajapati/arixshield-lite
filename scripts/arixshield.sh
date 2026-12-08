@@ -155,6 +155,44 @@ read_stat_idx() {
     fi
 }
 
+read_top_ips() {
+    command -v bpftool &>/dev/null || return 0
+    [[ -e "${PIN_DIR}/rate_map" ]] || return 0
+
+    if command -v python3 &>/dev/null; then
+        bpftool -j map dump pinned "${PIN_DIR}/rate_map" 2>/dev/null | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+rows = []
+for item in data:
+    k = item.get("key")
+    v = item.get("value")
+    if isinstance(k, list) and len(k) == 4:
+        ip = ".".join(str(int(x, 16) if isinstance(x, str) else int(x)) for x in k)
+    else:
+        continue
+    if isinstance(v, list) and len(v) >= 24:
+        b = [int(x, 16) if isinstance(x, str) else int(x) for x in v]
+        total = int.from_bytes(bytes(b[8:16]), "little")
+        dropped = int.from_bytes(bytes(b[16:24]), "little")
+    elif isinstance(item.get("formatted"), dict):
+        fv = item["formatted"].get("value", {})
+        total = int(fv.get("total_pkts", 0))
+        dropped = int(fv.get("dropped_pkts", 0))
+    else:
+        continue
+    if total > 0:
+        rows.append((total, dropped, ip))
+rows.sort(reverse=True)
+for idx, (tot, drp, ip) in enumerate(rows[:8], 1):
+    print(f"{idx}|{ip}|{tot}|{drp}")
+' 2>/dev/null || true
+    fi
+}
+
 draw_bar() {
     local val="$1" max="$2" width="${3:-30}" color="${4:-$C1}"
     [[ "$max" -le 0 ]] && max=1
@@ -260,6 +298,21 @@ cmd_monitor() {
         printf " ${DARK}│${NC}  ${GRAY}ICMP Floods   :${NC} "; draw_bar "$drop_icmp" "$bar_max" 28 "$MINT"; printf " ${WHITE}%10s pkts${NC}\n" "$drop_icmp"
         printf " ${DARK}│${NC}  ${GRAY}ACL Blacklist :${NC} "; draw_bar "$drop_bl" "$bar_max" 28 "$RED"; printf " ${WHITE}%10s pkts${NC}\n" "$drop_bl"
         printf " ${DARK}│${NC}  ${GRAY}Total Mitig.  :${NC} ${RED}%-12s${NC} ${GRAY}Passed:${NC} ${MINT}%-12s${NC} ${GRAY}Total:${NC} ${WHITE}%s${NC}\n" "$total_drop" "$passed_pkts" "$total_pkts"
+        echo -e " ${DARK}╰─────────────────────────────────────────────────────────────────────────────╯${NC}"
+        echo -e ""
+        echo -e " ${DARK}╭──${NC} ${C2}🌐 TOP 8 SOURCE IPs (LIVE KERNEL rate_map)${NC} ${DARK}────────────────────────────────╮${NC}"
+        printf " ${DARK}│${NC}  ${GRAY}%-3s %-18s %-14s %-14s %-16s${NC}\n" "#" "Source IP" "Total Pkts" "Dropped" "Action"
+        local top_ips
+        top_ips="$(read_top_ips)"
+        if [[ -z "$top_ips" ]]; then
+            printf " ${DARK}│${NC}  ${GRAY}%-68s${NC}\n" "Waiting for live IPv4 packets..."
+        else
+            while IFS='|' read -r r_idx r_ip r_tot r_drp; do
+                local r_act="${MINT}PASSING${NC}"
+                [[ "${r_drp:-0}" -gt 0 ]] && r_act="${RED}MITIGATING${NC}"
+                printf " ${DARK}│${NC}  ${C2}%-3s${NC} ${WHITE}%-18s${NC} ${C1}%-14s${NC} ${RED}%-14s${NC} %b\n" "$r_idx" "$r_ip" "$r_tot" "$r_drp" "$r_act"
+            done <<< "$top_ips"
+        fi
         echo -e " ${DARK}╰─────────────────────────────────────────────────────────────────────────────╯${NC}"
     done
 }
