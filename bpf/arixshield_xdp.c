@@ -240,7 +240,8 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         }
 
         __u32 udp_limit = get_cfg(CFG_UDP_PPS_LIMIT, 1500);
-        __u32 cur_udp = __sync_add_and_fetch(&st->udp_count, 1);
+        __sync_fetch_and_add(&st->udp_count, 1);
+        __u32 cur_udp = st->udp_count;
         if (cur_udp > udp_limit) {
             inc_stat(STAT_DROPPED_UDP);
             auto_block_ip(src_ip, auto_mitigate);
@@ -264,7 +265,8 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
 
         if (tcp->syn && !tcp->ack) {
             __u32 syn_limit = get_cfg(CFG_SYN_PPS_LIMIT, 250);
-            __u32 cur_syn = __sync_add_and_fetch(&st->syn_count, 1);
+            __sync_fetch_and_add(&st->syn_count, 1);
+            __u32 cur_syn = st->syn_count;
             if (cur_syn > syn_limit) {
                 inc_stat(STAT_DROPPED_SYN);
                 auto_block_ip(src_ip, auto_mitigate);
@@ -281,7 +283,8 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         }
 
         __u32 icmp_limit = get_cfg(CFG_ICMP_PPS_LIMIT, 30);
-        __u32 cur_icmp = __sync_add_and_fetch(&st->icmp_count, 1);
+        __sync_fetch_and_add(&st->icmp_count, 1);
+        __u32 cur_icmp = st->icmp_count;
         if (cur_icmp > icmp_limit) {
             inc_stat(STAT_DROPPED_ICMP);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
