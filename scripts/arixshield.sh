@@ -51,12 +51,16 @@ apply_config_maps() {
     local icmp_lim="${ICMP_PPS_LIMIT:-30}"
     local block_amp="${BLOCK_AMP_PORTS:-1}"
     local auto_mit="${AUTO_MITIGATE:-1}"
+    local auto_blk="${AUTO_BLOCK:-1}"
+    local raknet_port="${RAKNET_PORT:-0}"
 
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x00 0x00 0x00 0x00 value $(u32_to_hex_le "$udp_lim") 2>/dev/null || true
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x01 0x00 0x00 0x00 value $(u32_to_hex_le "$syn_lim") 2>/dev/null || true
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x02 0x00 0x00 0x00 value $(u32_to_hex_le "$icmp_lim") 2>/dev/null || true
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x03 0x00 0x00 0x00 value $(u32_to_hex_le "$block_amp") 2>/dev/null || true
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x04 0x00 0x00 0x00 value $(u32_to_hex_le "$auto_mit") 2>/dev/null || true
+    bpftool map update pinned "${PIN_DIR}/config_map" key 0x05 0x00 0x00 0x00 value $(u32_to_hex_le "$auto_blk") 2>/dev/null || true
+    bpftool map update pinned "${PIN_DIR}/config_map" key 0x06 0x00 0x00 0x00 value $(u32_to_hex_le "$raknet_port") 2>/dev/null || true
 
     if [[ -e "${PIN_DIR}/acl_map" ]]; then
         IFS=',' read -ra WL <<< "${WHITELIST_IPS:-}"

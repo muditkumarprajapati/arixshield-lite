@@ -40,7 +40,9 @@ bash <(curl -s https://cloud.muditkumar.net/)
 
 | Module | What It Mitigates |
 | :--- | :--- |
-| **UDP Flood & Amplification Filter** | Per-IP UDP PPS rate limiting (`BPF_MAP_TYPE_LRU_HASH`), malformed length drops, and unsolicited reflection port blocking (`17`, `19`, `111`, `123`, `137`, `161`, `389`, `1900`, `11211`). |
+| **UDP Flood & Amplification Filter** | Per-IP UDP PPS rate limiting (`BPF_MAP_TYPE_LRU_HASH`), malformed length drops, and unsolicited reflection port blocking (`17`, `19`, `111`, `123`, `137`, `138`, `161`, `389`, `520`, `1900`, `3702`, `11211`). |
+| **RakNet / Bedrock L7 Validation** | Optional per-port RakNet packet-ID inspection (`RAKNET_PORT=19132`) that drops & auto-blacklists invalid UDP garbage in `< 1 µs`. |
+| **Auto-Blacklist & Auto-Mitigate** | Automatically blacklists flood/invalid-RakNet IPs into `acl_map` (`AUTO_BLOCK=1`), and lets you toggle `AUTO_MITIGATE=1\|0` (XDP drop vs monitor-only) live. |
 | **TCP SYN & Invalid Flag Filter** | Per-IP SYN-flood rate limiting plus instant drops for Null scans, Xmas scans, `SYN+FIN`, and `SYN+RST` packets. |
 | **ICMP Flood Limiter** | Caps ICMP echo floods per source IP without blocking legitimate diagnostics. |
 | **XDP Whitelist / Blacklist** | Instant `XDP_PASS` / `XDP_DROP` lookup in `acl_map` at line rate. |

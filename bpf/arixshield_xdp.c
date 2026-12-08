@@ -32,6 +32,8 @@ enum cfg_idx {
     CFG_ICMP_PPS_LIMIT,
     CFG_BLOCK_AMP_PORTS,
     CFG_AUTO_MITIGATE,
+    CFG_AUTO_BLOCK,
+    CFG_RAKNET_PORT,
     CFG_MAX
 };
 
@@ -93,15 +95,35 @@ static __always_inline int is_amp_src_port(__u16 sport_host) {
         case 19:    // Chargen
         case 111:   // Portmap
         case 123:   // NTP monlist
-        case 137:   // NetBIOS
+        case 137:   // NetBIOS-NS
+        case 138:   // NetBIOS-DGM
         case 161:   // SNMP
         case 389:   // CLDAP
+        case 520:   // RIP
         case 1900:  // SSDP
+        case 3702:  // WS-Discovery
         case 11211: // Memcached
             return 1;
         default:
             return 0;
     }
+}
+
+static __always_inline int is_valid_raknet_pid(__u8 pid) {
+    switch (pid) {
+        case 0x00: case 0x01: case 0x02: case 0x05:
+        case 0x07: case 0x09: case 0x13: case 0xc0:
+            return 1;
+        default:
+            return (pid >= 0x80 && pid <= 0xFE) ? 1 : 0;
+    }
+}
+
+static __always_inline void auto_block_ip(__u32 src_ip, __u32 auto_mitigate) {
+    if (!auto_mitigate) return;
+    if (get_cfg_bool(CFG_AUTO_BLOCK, 1) != 1) return;
+    __u8 bl = 2;
+    bpf_map_update_elem(&acl_map, &src_ip, &bl, BPF_NOEXIST);
 }
 
 SEC("xdp")
@@ -184,6 +206,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         }
 
         __u16 sport = bpf_ntohs(udp->source);
+        __u16 dport = bpf_ntohs(udp->dest);
         __u16 ulen  = bpf_ntohs(udp->len);
 
         // Drop invalid UDP length
@@ -198,10 +221,22 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
             return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
+        // RakNet / Minecraft Bedrock L7 Packet-ID validation on configured port (e.g. 19132)
+        __u32 raknet_port = get_cfg_bool(CFG_RAKNET_PORT, 0);
+        if (raknet_port > 0 && dport == (__u16)raknet_port) {
+            __u8 *payload = (__u8 *)(udp + 1);
+            if ((void *)(payload + 3) > data_end || !is_valid_raknet_pid(*payload)) {
+                inc_stat(STAT_DROPPED_UDP);
+                auto_block_ip(src_ip, auto_mitigate);
+                return auto_mitigate ? XDP_DROP : XDP_PASS;
+            }
+        }
+
         __u32 udp_limit = get_cfg(CFG_UDP_PPS_LIMIT, 1500);
         __u32 cur_udp = __sync_add_and_fetch(&st->udp_count, 1);
         if (cur_udp > udp_limit) {
             inc_stat(STAT_DROPPED_UDP);
+            auto_block_ip(src_ip, auto_mitigate);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
     }
@@ -225,6 +260,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
             __u32 cur_syn = __sync_add_and_fetch(&st->syn_count, 1);
             if (cur_syn > syn_limit) {
                 inc_stat(STAT_DROPPED_SYN);
+                auto_block_ip(src_ip, auto_mitigate);
                 return auto_mitigate ? XDP_DROP : XDP_PASS;
             }
         }
