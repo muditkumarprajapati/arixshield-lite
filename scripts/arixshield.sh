@@ -230,7 +230,36 @@ cmd_monitor() {
     trap 'echo -e "\n${NC}"; exit 0' INT TERM
 
     while true; do
-        sleep 1
+        local key=""
+        read -rsn1 -t 1 key || true
+        case "$key" in
+            b|B)
+                echo ""
+                read -rp "Enter IPv4 to Blacklist (XDP_DROP): " bl_ip
+                [[ -n "$bl_ip" ]] && cmd_acl blacklist "$bl_ip" && sleep 1
+                ;;
+            w|W)
+                echo ""
+                read -rp "Enter IPv4 to Whitelist (XDP_PASS): " wl_ip
+                [[ -n "$wl_ip" ]] && cmd_acl whitelist "$wl_ip" && sleep 1
+                ;;
+            u|U)
+                echo ""
+                read -rp "Enter IPv4 to Unblock: " ub_ip
+                [[ -n "$ub_ip" ]] && cmd_acl unblock "$ub_ip" && sleep 1
+                ;;
+            a|A)
+                if [[ "${AUTO_MITIGATE:-1}" == "0" ]]; then
+                    cmd_auto_mitigate on >/dev/null
+                else
+                    cmd_auto_mitigate off >/dev/null
+                fi
+                ;;
+            q|Q)
+                echo -e "\n${NC}"
+                exit 0
+                ;;
+        esac
         local cur_rx_pkts cur_rx_bytes cur_tx_bytes
         cur_rx_pkts="$(cat "/sys/class/net/${iface}/statistics/rx_packets" 2>/dev/null || echo 0)"
         cur_rx_bytes="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
@@ -314,7 +343,32 @@ cmd_monitor() {
             done <<< "$top_ips"
         fi
         echo -e " ${DARK}╰─────────────────────────────────────────────────────────────────────────────╯${NC}"
+        echo -e "  ${C1}[B]${NC} Blacklist IP   ${MINT}[W]${NC} Whitelist IP   ${C2}[U]${NC} Unblock IP   ${GRAY}[A]${NC} Auto-Mitigate   ${RED}[Q]${NC} Quit"
     done
+}
+
+persist_acl_conf() {
+    local action="$1" ip="$2"
+    [[ -f "$CONF_FILE" ]] || return 0
+    local var="WHITELIST_IPS"
+    [[ "$action" == "blacklist" ]] && var="BLACKLIST_IPS"
+
+    local cur
+    cur="$(grep -E "^${var}=" "$CONF_FILE" 2>/dev/null | cut -d'"' -f2 || true)"
+    if [[ "$action" == "unblock" ]]; then
+        for v in WHITELIST_IPS BLACKLIST_IPS; do
+            local val
+            val="$(grep -E "^${v}=" "$CONF_FILE" 2>/dev/null | cut -d'"' -f2 || true)"
+            local updated
+            updated="$(echo "$val" | tr ',' '\n' | grep -vx "$ip" | paste -sd',' - || true)"
+            sed -i "s|^${v}=.*|${v}=\"${updated}\"|" "$CONF_FILE" 2>/dev/null || true
+        done
+    else
+        if ! echo "$cur" | tr ',' '\n' | grep -qx "$ip"; then
+            local next="${cur:+${cur},}${ip}"
+            sed -i "s|^${var}=.*|${var}=\"${next}\"|" "$CONF_FILE" 2>/dev/null || true
+        fi
+    fi
 }
 
 cmd_acl() {
@@ -323,9 +377,11 @@ cmd_acl() {
     [[ "$action" == "blacklist" ]] && val="0x02"
     if [[ "$action" == "unblock" ]]; then
         bpftool map delete pinned "${PIN_DIR}/acl_map" key $(ip_to_hex_le "$ip") 2>/dev/null || true
+        persist_acl_conf unblock "$ip"
         echo -e "${C2}● Removed ${ip} from ArixShield ACL.${NC}"
     else
         bpftool map update pinned "${PIN_DIR}/acl_map" key $(ip_to_hex_le "$ip") value "$val"
+        persist_acl_conf "$action" "$ip"
         echo -e "${MINT}✔ Added ${ip} to ArixShield ${action}.${NC}"
     fi
 }
