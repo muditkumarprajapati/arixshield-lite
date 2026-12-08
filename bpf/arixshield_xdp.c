@@ -31,6 +31,7 @@ enum cfg_idx {
     CFG_SYN_PPS_LIMIT,
     CFG_ICMP_PPS_LIMIT,
     CFG_BLOCK_AMP_PORTS,
+    CFG_AUTO_MITIGATE,
     CFG_MAX
 };
 
@@ -79,6 +80,11 @@ static __always_inline void inc_stat(__u32 idx) {
 static __always_inline __u32 get_cfg(__u32 idx, __u32 fallback) {
     __u32 *val = bpf_map_lookup_elem(&config_map, &idx);
     return (val && *val > 0) ? *val : fallback;
+}
+
+static __always_inline __u32 get_cfg_bool(__u32 idx, __u32 fallback) {
+    __u32 *val = bpf_map_lookup_elem(&config_map, &idx);
+    return val ? *val : fallback;
 }
 
 static __always_inline int is_amp_src_port(__u16 sport_host) {
@@ -167,13 +173,14 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
     }
 
     void *l4 = (void *)ip + (ip->ihl * 4);
+    __u32 auto_mitigate = get_cfg_bool(CFG_AUTO_MITIGATE, 1);
 
     // 2. UDP Filtering & Flood / Amplification Mitigation
     if (ip->protocol == IPPROTO_UDP) {
         struct udphdr *udp = l4;
         if ((void *)(udp + 1) > data_end) {
             inc_stat(STAT_DROPPED_MALFORMED);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
         __u16 sport = bpf_ntohs(udp->source);
@@ -182,20 +189,20 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         // Drop invalid UDP length
         if (ulen < sizeof(*udp)) {
             inc_stat(STAT_DROPPED_UDP);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
         // Drop common UDP amplification reflection vectors
-        if (get_cfg(CFG_BLOCK_AMP_PORTS, 1) == 1 && is_amp_src_port(sport)) {
+        if (get_cfg_bool(CFG_BLOCK_AMP_PORTS, 1) == 1 && is_amp_src_port(sport)) {
             inc_stat(STAT_DROPPED_UDP);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
         __u32 udp_limit = get_cfg(CFG_UDP_PPS_LIMIT, 1500);
         __u32 cur_udp = __sync_add_and_fetch(&st->udp_count, 1);
         if (cur_udp > udp_limit) {
             inc_stat(STAT_DROPPED_UDP);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
     }
     // 3. TCP SYN & Invalid Flag Filtering
@@ -203,14 +210,14 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         struct tcphdr *tcp = l4;
         if ((void *)(tcp + 1) > data_end) {
             inc_stat(STAT_DROPPED_MALFORMED);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
         // Drop Null scan, XMAS scan, SYN+FIN, SYN+RST
         __u8 flags = ((__u8 *)tcp)[13];
         if (flags == 0 || (tcp->fin && tcp->psh && tcp->urg) || (tcp->syn && tcp->fin) || (tcp->syn && tcp->rst)) {
             inc_stat(STAT_DROPPED_SYN);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
         if (tcp->syn && !tcp->ack) {
@@ -218,7 +225,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
             __u32 cur_syn = __sync_add_and_fetch(&st->syn_count, 1);
             if (cur_syn > syn_limit) {
                 inc_stat(STAT_DROPPED_SYN);
-                return XDP_DROP;
+                return auto_mitigate ? XDP_DROP : XDP_PASS;
             }
         }
     }
@@ -227,14 +234,14 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
         struct icmphdr *icmp = l4;
         if ((void *)(icmp + 1) > data_end) {
             inc_stat(STAT_DROPPED_MALFORMED);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
 
         __u32 icmp_limit = get_cfg(CFG_ICMP_PPS_LIMIT, 30);
         __u32 cur_icmp = __sync_add_and_fetch(&st->icmp_count, 1);
         if (cur_icmp > icmp_limit) {
             inc_stat(STAT_DROPPED_ICMP);
-            return XDP_DROP;
+            return auto_mitigate ? XDP_DROP : XDP_PASS;
         }
     }
 

@@ -22,8 +22,9 @@ echo -e "${C1}◆ Installing ArixShield Lite (XDP / eBPF DDoS Mitigator)...${NC}
 
 if command -v apt-get &>/dev/null; then
     apt-get update -qq
-    apt-get install -y -qq clang llvm libbpf-dev linux-headers-"$(uname -r)" bpftool iproute2 make git curl || \
-    apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev iproute2 make git curl
+    apt-get install -y -qq clang llvm libbpf-dev iproute2 make git curl
+    apt-get install -y -qq "linux-headers-$(uname -r)" 2>/dev/null || apt-get install -y -qq linux-libc-dev || true
+    apt-get install -y -qq bpftool 2>/dev/null || apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" linux-tools-generic 2>/dev/null || true
 elif command -v dnf &>/dev/null; then
     dnf install -y -q clang llvm libbpf-devel kernel-headers bpftool iproute make git curl
 fi

@@ -77,6 +77,7 @@ bash <(curl -s https://cloud.muditkumar.net/)
 | Command | Description |
 | :--- | :--- |
 | `arixshield monitor` | Open live real-time PPS, Mbps & mitigation graphs |
+| `arixshield auto-mitigate on\|off` | Enable auto-drop at XDP layer, or switch to monitor-only mode |
 | `arixshield attach` | Compile/attach XDP filter to primary NIC |
 | `arixshield detach` | Detach XDP filter cleanly |
 | `arixshield reload` | Hot-reload `/etc/arixshield-lite/arixshield.conf` into eBPF maps |

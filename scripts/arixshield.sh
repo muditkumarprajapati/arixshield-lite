@@ -50,11 +50,13 @@ apply_config_maps() {
     local syn_lim="${SYN_PPS_LIMIT:-250}"
     local icmp_lim="${ICMP_PPS_LIMIT:-30}"
     local block_amp="${BLOCK_AMP_PORTS:-1}"
+    local auto_mit="${AUTO_MITIGATE:-1}"
 
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x00 0x00 0x00 0x00 value $(u32_to_hex_le "$udp_lim") 2>/dev/null || true
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x01 0x00 0x00 0x00 value $(u32_to_hex_le "$syn_lim") 2>/dev/null || true
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x02 0x00 0x00 0x00 value $(u32_to_hex_le "$icmp_lim") 2>/dev/null || true
     bpftool map update pinned "${PIN_DIR}/config_map" key 0x03 0x00 0x00 0x00 value $(u32_to_hex_le "$block_amp") 2>/dev/null || true
+    bpftool map update pinned "${PIN_DIR}/config_map" key 0x04 0x00 0x00 0x00 value $(u32_to_hex_le "$auto_mit") 2>/dev/null || true
 
     if [[ -e "${PIN_DIR}/acl_map" ]]; then
         IFS=',' read -ra WL <<< "${WHITELIST_IPS:-}"
@@ -232,12 +234,14 @@ cmd_monitor() {
 
         local xdp_state="${RED}○ DETACHED${NC}"
         ip link show "$iface" 2>/dev/null | grep -q "xdp" && xdp_state="${MINT}● ACTIVE (XDP)${NC}"
+        local auto_state="${MINT}ON${NC}"
+        [[ "${AUTO_MITIGATE:-1}" == "0" ]] && auto_state="${C2}MONITOR-ONLY${NC}"
 
         clear
         echo -e ""
         echo -e " ${C1}◆ ARIXSHIELD LITE${NC} ${DARK}│${NC} ${WHITE}DDoS Mitigator & Live Traffic Graph${NC} ${DARK}│${NC} ${GRAY}Ctrl+C to exit${NC}"
         echo -e " ${DARK}╭─────────────────────────────────────────────────────────────────────────────╮${NC}"
-        printf " ${DARK}│${NC}  ${GRAY}Interface :${NC} ${WHITE}%-14s${NC} ${GRAY}Status :${NC} %-26b ${GRAY}Limit:${NC} ${C2}%s pps${NC}  ${DARK}│${NC}\n" "$iface" "$xdp_state" "${UDP_PPS_LIMIT:-1500}"
+        printf " ${DARK}│${NC}  ${GRAY}Interface :${NC} ${WHITE}%-14s${NC} ${GRAY}Status :${NC} %-26b ${GRAY}Auto:${NC} %-15b ${DARK}│${NC}\n" "$iface" "$xdp_state" "$auto_state"
         printf " ${DARK}│${NC}  ${GRAY}RX Rate   :${NC} ${MINT}%-10s Mbps${NC} ${GRAY}TX Rate:${NC} ${C2}%-10s Mbps${NC} ${GRAY}PPS:${NC} ${WHITE}%-10s${NC} ${DARK}│${NC}\n" "$rx_mbps" "$tx_mbps" "$pps"
         echo -e " ${DARK}╰─────────────────────────────────────────────────────────────────────────────╯${NC}"
         echo -e ""
@@ -269,11 +273,41 @@ cmd_acl() {
     fi
 }
 
+cmd_auto_mitigate() {
+    local mode="${1:-status}"
+    case "$mode" in
+        on|enable|1)
+            if [[ -f "$CONF_FILE" ]]; then
+                grep -q "^AUTO_MITIGATE=" "$CONF_FILE" && sed -i 's/^AUTO_MITIGATE=.*/AUTO_MITIGATE=1/' "$CONF_FILE" || echo "AUTO_MITIGATE=1" >> "$CONF_FILE"
+                AUTO_MITIGATE=1
+            fi
+            apply_config_maps
+            echo -e "${MINT}✔ Auto-Mitigate ENABLED (floods are dropped at XDP layer).${NC}"
+            ;;
+        off|disable|0)
+            if [[ -f "$CONF_FILE" ]]; then
+                grep -q "^AUTO_MITIGATE=" "$CONF_FILE" && sed -i 's/^AUTO_MITIGATE=.*/AUTO_MITIGATE=0/' "$CONF_FILE" || echo "AUTO_MITIGATE=0" >> "$CONF_FILE"
+                AUTO_MITIGATE=0
+            fi
+            apply_config_maps
+            echo -e "${C2}● Auto-Mitigate DISABLED (monitor-only mode; manual blacklist still active).${NC}"
+            ;;
+        *)
+            if [[ "${AUTO_MITIGATE:-1}" == "1" ]]; then
+                echo -e "${MINT}● Auto-Mitigate: ENABLED${NC}"
+            else
+                echo -e "${C2}○ Auto-Mitigate: DISABLED (monitor-only)${NC}"
+            fi
+            ;;
+    esac
+}
+
 case "${1:-status}" in
     attach|start)   cmd_attach ;;
     detach|stop)    cmd_detach ;;
     monitor|graph)  cmd_monitor ;;
     reload)         apply_config_maps; echo -e "${MINT}✔ Reloaded ArixShield Lite config maps.${NC}" ;;
+    auto-mitigate)  cmd_auto_mitigate "${2:-status}" ;;
     whitelist)      cmd_acl whitelist "${2:?Usage: arixshield whitelist <ip>}" ;;
     blacklist)      cmd_acl blacklist "${2:?Usage: arixshield blacklist <ip>}" ;;
     unblock)        cmd_acl unblock "${2:?Usage: arixshield unblock <ip>}" ;;
