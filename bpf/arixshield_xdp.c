@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+// ArixShield Lite — High-Speed XDP / eBPF DDoS Mitigator & UDP Packet Filter
+// Author: Mudit Kumar Prajapati (muditkumar.net)
+
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+#include <linux/tcp.h>
+#include <linux/icmp.h>
+#include <linux/in.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
+
+#define MAX_TRACKED_IPS 65536
+#define NS_PER_SEC      1000000000ULL
+
+enum stat_idx {
+    STAT_TOTAL_PKTS = 0,
+    STAT_PASSED_PKTS,
+    STAT_DROPPED_UDP,
+    STAT_DROPPED_SYN,
+    STAT_DROPPED_ICMP,
+    STAT_DROPPED_BLACKLIST,
+    STAT_DROPPED_MALFORMED,
+    STAT_MAX
+};
+
+enum cfg_idx {
+    CFG_UDP_PPS_LIMIT = 0,
+    CFG_SYN_PPS_LIMIT,
+    CFG_ICMP_PPS_LIMIT,
+    CFG_BLOCK_AMP_PORTS,
+    CFG_MAX
+};
+
+struct rate_state {
+    __u64 window_start_ns;
+    __u32 udp_count;
+    __u32 syn_count;
+    __u32 icmp_count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, STAT_MAX);
+    __type(key, __u32);
+    __type(value, __u64);
+} stats_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, CFG_MAX);
+    __type(key, __u32);
+    __type(value, __u32);
+} config_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32);   // IPv4 address (network byte order)
+    __type(value, __u8);  // 1 = whitelist, 2 = blacklist
+} acl_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, MAX_TRACKED_IPS);
+    __type(key, __u32);
+    __type(value, struct rate_state);
+} rate_map SEC(".maps");
+
+static __always_inline void inc_stat(__u32 idx) {
+    __u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
+    if (val) {
+        __sync_fetch_and_add(val, 1);
+    }
+}
+
+static __always_inline __u32 get_cfg(__u32 idx, __u32 fallback) {
+    __u32 *val = bpf_map_lookup_elem(&config_map, &idx);
+    return (val && *val > 0) ? *val : fallback;
+}
+
+static __always_inline int is_amp_src_port(__u16 sport_host) {
+    switch (sport_host) {
+        case 17:    // QOTD
+        case 19:    // Chargen
+        case 111:   // Portmap
+        case 123:   // NTP monlist
+        case 137:   // NetBIOS
+        case 161:   // SNMP
+        case 389:   // CLDAP
+        case 1900:  // SSDP
+        case 11211: // Memcached
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+SEC("xdp")
+int arixshield_xdp_filter(struct xdp_md *ctx) {
+    void *data_end = (void *)(long)ctx->data_end;
+    void *data     = (void *)(long)ctx->data;
+
+    inc_stat(STAT_TOTAL_PKTS);
+
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end) {
+        inc_stat(STAT_DROPPED_MALFORMED);
+        return XDP_DROP;
+    }
+
+    // Pass non-IPv4 traffic (ARP, IPv6 handled by host stack)
+    if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+        inc_stat(STAT_PASSED_PKTS);
+        return XDP_PASS;
+    }
+
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end) {
+        inc_stat(STAT_DROPPED_MALFORMED);
+        return XDP_DROP;
+    }
+
+    if (ip->ihl < 5) {
+        inc_stat(STAT_DROPPED_MALFORMED);
+        return XDP_DROP;
+    }
+
+    __u32 src_ip = ip->saddr;
+
+    // 1. ACL Check (Whitelist / Blacklist)
+    __u8 *acl = bpf_map_lookup_elem(&acl_map, &src_ip);
+    if (acl) {
+        if (*acl == 1) {
+            inc_stat(STAT_PASSED_PKTS);
+            return XDP_PASS;
+        }
+        if (*acl == 2) {
+            inc_stat(STAT_DROPPED_BLACKLIST);
+            return XDP_DROP;
+        }
+    }
+
+    __u64 now = bpf_ktime_get_ns();
+    struct rate_state *st = bpf_map_lookup_elem(&rate_map, &src_ip);
+    struct rate_state new_st = {
+        .window_start_ns = now,
+        .udp_count = 0,
+        .syn_count = 0,
+        .icmp_count = 0,
+    };
+
+    if (!st) {
+        bpf_map_update_elem(&rate_map, &src_ip, &new_st, BPF_ANY);
+        st = bpf_map_lookup_elem(&rate_map, &src_ip);
+        if (!st) {
+            inc_stat(STAT_PASSED_PKTS);
+            return XDP_PASS;
+        }
+    } else if (now - st->window_start_ns >= NS_PER_SEC) {
+        st->window_start_ns = now;
+        st->udp_count = 0;
+        st->syn_count = 0;
+        st->icmp_count = 0;
+    }
+
+    void *l4 = (void *)ip + (ip->ihl * 4);
+
+    // 2. UDP Filtering & Flood / Amplification Mitigation
+    if (ip->protocol == IPPROTO_UDP) {
+        struct udphdr *udp = l4;
+        if ((void *)(udp + 1) > data_end) {
+            inc_stat(STAT_DROPPED_MALFORMED);
+            return XDP_DROP;
+        }
+
+        __u16 sport = bpf_ntohs(udp->source);
+        __u16 ulen  = bpf_ntohs(udp->len);
+
+        // Drop invalid UDP length
+        if (ulen < sizeof(*udp)) {
+            inc_stat(STAT_DROPPED_UDP);
+            return XDP_DROP;
+        }
+
+        // Drop common UDP amplification reflection vectors
+        if (get_cfg(CFG_BLOCK_AMP_PORTS, 1) == 1 && is_amp_src_port(sport)) {
+            inc_stat(STAT_DROPPED_UDP);
+            return XDP_DROP;
+        }
+
+        __u32 udp_limit = get_cfg(CFG_UDP_PPS_LIMIT, 1500);
+        __u32 cur_udp = __sync_add_and_fetch(&st->udp_count, 1);
+        if (cur_udp > udp_limit) {
+            inc_stat(STAT_DROPPED_UDP);
+            return XDP_DROP;
+        }
+    }
+    // 3. TCP SYN & Invalid Flag Filtering
+    else if (ip->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcp = l4;
+        if ((void *)(tcp + 1) > data_end) {
+            inc_stat(STAT_DROPPED_MALFORMED);
+            return XDP_DROP;
+        }
+
+        // Drop Null scan, XMAS scan, SYN+FIN, SYN+RST
+        __u8 flags = ((__u8 *)tcp)[13];
+        if (flags == 0 || (tcp->fin && tcp->psh && tcp->urg) || (tcp->syn && tcp->fin) || (tcp->syn && tcp->rst)) {
+            inc_stat(STAT_DROPPED_SYN);
+            return XDP_DROP;
+        }
+
+        if (tcp->syn && !tcp->ack) {
+            __u32 syn_limit = get_cfg(CFG_SYN_PPS_LIMIT, 250);
+            __u32 cur_syn = __sync_add_and_fetch(&st->syn_count, 1);
+            if (cur_syn > syn_limit) {
+                inc_stat(STAT_DROPPED_SYN);
+                return XDP_DROP;
+            }
+        }
+    }
+    // 4. ICMP Flood Limiter
+    else if (ip->protocol == IPPROTO_ICMP) {
+        struct icmphdr *icmp = l4;
+        if ((void *)(icmp + 1) > data_end) {
+            inc_stat(STAT_DROPPED_MALFORMED);
+            return XDP_DROP;
+        }
+
+        __u32 icmp_limit = get_cfg(CFG_ICMP_PPS_LIMIT, 30);
+        __u32 cur_icmp = __sync_add_and_fetch(&st->icmp_count, 1);
+        if (cur_icmp > icmp_limit) {
+            inc_stat(STAT_DROPPED_ICMP);
+            return XDP_DROP;
+        }
+    }
+
+    inc_stat(STAT_PASSED_PKTS);
+    return XDP_PASS;
+}
+
+char _license[] SEC("license") = "MIT";

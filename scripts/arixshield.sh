@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# ArixShield Lite — XDP / eBPF DDoS Mitigator & Live Graph Monitor
+# Author: Mudit Kumar Prajapati (muditkumar.net)
+# ==============================================================================
+set -euo pipefail
+
+CONF_FILE="/etc/arixshield-lite/arixshield.conf"
+BPF_OBJ="/opt/arixshield-lite/build/arixshield_xdp.o"
+PIN_DIR="/sys/fs/bpf/arixshield_lite"
+
+[[ -f "$CONF_FILE" ]] && source "$CONF_FILE"
+
+C1='\033[38;5;208m'   # Warm Orange
+C2='\033[38;5;221m'   # Amber Gold
+MINT='\033[38;5;48m'  # Emerald
+RED='\033[38;5;196m'  # Crimson
+WHITE='\033[1;38;5;255m'
+GRAY='\033[38;5;244m'
+DARK='\033[38;5;239m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+detect_iface() {
+    if [[ -n "${INTERFACE:-}" ]] && ip link show "$INTERFACE" &>/dev/null; then
+        echo "$INTERFACE"
+        return
+    fi
+    ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || \
+    ip -o link show up | awk -F': ' '$2 != "lo" {print $2; exit}'
+}
+
+ip_to_hex_le() {
+    local ip="$1"
+    local a b c d
+    IFS='.' read -r a b c d <<< "$ip"
+    printf "0x%02x 0x%02x 0x%02x 0x%02x" "$a" "$b" "$c" "$d"
+}
+
+u32_to_hex_le() {
+    local v="$1"
+    printf "0x%02x 0x%02x 0x%02x 0x%02x" $((v & 0xff)) $(((v >> 8) & 0xff)) $(((v >> 16) & 0xff)) $(((v >> 24) & 0xff))
+}
+
+apply_config_maps() {
+    command -v bpftool &>/dev/null || return 0
+    [[ -e "${PIN_DIR}/config_map" ]] || return 0
+
+    local udp_lim="${UDP_PPS_LIMIT:-1500}"
+    local syn_lim="${SYN_PPS_LIMIT:-250}"
+    local icmp_lim="${ICMP_PPS_LIMIT:-30}"
+    local block_amp="${BLOCK_AMP_PORTS:-1}"
+
+    bpftool map update pinned "${PIN_DIR}/config_map" key 0x00 0x00 0x00 0x00 value $(u32_to_hex_le "$udp_lim") 2>/dev/null || true
+    bpftool map update pinned "${PIN_DIR}/config_map" key 0x01 0x00 0x00 0x00 value $(u32_to_hex_le "$syn_lim") 2>/dev/null || true
+    bpftool map update pinned "${PIN_DIR}/config_map" key 0x02 0x00 0x00 0x00 value $(u32_to_hex_le "$icmp_lim") 2>/dev/null || true
+    bpftool map update pinned "${PIN_DIR}/config_map" key 0x03 0x00 0x00 0x00 value $(u32_to_hex_le "$block_amp") 2>/dev/null || true
+
+    if [[ -e "${PIN_DIR}/acl_map" ]]; then
+        IFS=',' read -ra WL <<< "${WHITELIST_IPS:-}"
+        for ip in "${WL[@]}"; do
+            ip="${ip// /}"
+            [[ -n "$ip" ]] && bpftool map update pinned "${PIN_DIR}/acl_map" key $(ip_to_hex_le "$ip") value 0x01 2>/dev/null || true
+        done
+        IFS=',' read -ra BL <<< "${BLACKLIST_IPS:-}"
+        for ip in "${BL[@]}"; do
+            ip="${ip// /}"
+            [[ -n "$ip" ]] && bpftool map update pinned "${PIN_DIR}/acl_map" key $(ip_to_hex_le "$ip") value 0x02 2>/dev/null || true
+        done
+    fi
+}
+
+cmd_attach() {
+    local iface
+    iface="$(detect_iface)"
+    if [[ -z "$iface" ]]; then
+        echo -e "${RED}✘ Could not detect primary network interface.${NC}"
+        exit 1
+    fi
+    if [[ ! -f "$BPF_OBJ" ]]; then
+        echo -e "${RED}✘ Compiled eBPF object not found at ${BPF_OBJ}. Run make install first.${NC}"
+        exit 1
+    fi
+
+    mkdir -p /sys/fs/bpf
+    mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
+    rm -rf "$PIN_DIR"
+    mkdir -p "$PIN_DIR"
+
+    ip link set dev "$iface" xdp off 2>/dev/null || true
+    ip link set dev "$iface" xdpgeneric off 2>/dev/null || true
+
+    local mode="${XDP_MODE:-auto}"
+    local attached="false"
+
+    if [[ "$mode" == "drv" || "$mode" == "auto" ]]; then
+        if ip link set dev "$iface" xdpdrv obj "$BPF_OBJ" sec xdp 2>/dev/null; then
+            attached="drv"
+        fi
+    fi
+    if [[ "$attached" == "false" && ("$mode" == "generic" || "$mode" == "auto") ]]; then
+        if ip link set dev "$iface" xdpgeneric obj "$BPF_OBJ" sec xdp; then
+            attached="generic"
+        fi
+    fi
+
+    if [[ "$attached" == "false" ]]; then
+        echo -e "${RED}✘ Failed to attach XDP filter on ${iface}.${NC}"
+        exit 1
+    fi
+
+    # Pin maps for live telemetry & ACL updates
+    if command -v bpftool &>/dev/null; then
+        local prog_id
+        prog_id="$(bpftool net show dev "$iface" 2>/dev/null | grep -oE 'id [0-9]+' | head -n1 | awk '{print $2}' || true)"
+        if [[ -n "$prog_id" ]]; then
+            local map_ids
+            map_ids="$(bpftool prog show id "$prog_id" 2>/dev/null | grep -oE 'map_ids [0-9,]+' | cut -d' ' -f2 | tr ',' ' ' || true)"
+            for mid in $map_ids; do
+                local mname
+                mname="$(bpftool map show id "$mid" 2>/dev/null | grep -oE 'name [a-zA-Z0-9_]+' | awk '{print $2}' || true)"
+                [[ -n "$mname" ]] && bpftool map pin id "$mid" "${PIN_DIR}/${mname}" 2>/dev/null || true
+            done
+        fi
+    fi
+
+    apply_config_maps
+    echo -e "${MINT}✔ ArixShield Lite XDP attached on ${WHITE}${iface}${MINT} (mode: ${C2}${attached}${MINT})${NC}"
+}
+
+cmd_detach() {
+    local iface
+    iface="$(detect_iface)"
+    ip link set dev "$iface" xdp off 2>/dev/null || true
+    ip link set dev "$iface" xdpgeneric off 2>/dev/null || true
+    rm -rf "$PIN_DIR"
+    echo -e "${C2}● ArixShield Lite XDP detached from ${iface}.${NC}"
+}
+
+read_stat_idx() {
+    local idx="$1"
+    if command -v bpftool &>/dev/null && [[ -e "${PIN_DIR}/stats_map" ]]; then
+        local key_hex
+        key_hex="$(u32_to_hex_le "$idx")"
+        bpftool map lookup pinned "${PIN_DIR}/stats_map" key $key_hex 2>/dev/null \
+            | grep -oE '"value":[[:space:]]*[0-9]+' | awk -F: '{s+=$2} END{print s+0}' || echo 0
+    else
+        echo 0
+    fi
+}
+
+draw_bar() {
+    local val="$1" max="$2" width="${3:-30}" color="${4:-$C1}"
+    [[ "$max" -le 0 ]] && max=1
+    local filled=$(( val * width / max ))
+    [[ "$filled" -gt "$width" ]] && filled=$width
+    local empty=$(( width - filled ))
+    local bar=""
+    for ((i=0; i<filled; i++)); do bar+="█"; done
+    for ((i=0; i<empty; i++)); do bar+="░"; done
+    printf "${color}%s${NC}" "$bar"
+}
+
+spark_char() {
+    local val="$1" max="$2"
+    local chars=("▁" "▂" "▃" "▄" "▅" "▆" "▇" "█")
+    [[ "$max" -le 0 ]] && max=1
+    local idx=$(( val * 7 / max ))
+    [[ "$idx" -lt 0 ]] && idx=0
+    [[ "$idx" -gt 7 ]] && idx=7
+    printf "%s" "${chars[$idx]}"
+}
+
+cmd_monitor() {
+    local iface
+    iface="$(detect_iface)"
+    local pps_history=()
+    local drop_history=()
+
+    local prev_rx_pkts prev_rx_bytes prev_tx_bytes prev_drop
+    prev_rx_pkts="$(cat "/sys/class/net/${iface}/statistics/rx_packets" 2>/dev/null || echo 0)"
+    prev_rx_bytes="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
+    prev_tx_bytes="$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)"
+    prev_drop="$(read_stat_idx 2)"
+
+    trap 'echo -e "\n${NC}"; exit 0' INT TERM
+
+    while true; do
+        sleep 1
+        local cur_rx_pkts cur_rx_bytes cur_tx_bytes
+        cur_rx_pkts="$(cat "/sys/class/net/${iface}/statistics/rx_packets" 2>/dev/null || echo 0)"
+        cur_rx_bytes="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
+        cur_tx_bytes="$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)"
+
+        local total_pkts passed_pkts drop_udp drop_syn drop_icmp drop_bl drop_mal
+        total_pkts="$(read_stat_idx 0)"
+        passed_pkts="$(read_stat_idx 1)"
+        drop_udp="$(read_stat_idx 2)"
+        drop_syn="$(read_stat_idx 3)"
+        drop_icmp="$(read_stat_idx 4)"
+        drop_bl="$(read_stat_idx 5)"
+        drop_mal="$(read_stat_idx 6)"
+
+        local total_drop=$((drop_udp + drop_syn + drop_icmp + drop_bl + drop_mal))
+        local pps=$((cur_rx_pkts - prev_rx_pkts))
+        local dpps=$((drop_udp - prev_drop))
+        [[ $pps -lt 0 ]] && pps=0
+        [[ $dpps -lt 0 ]] && dpps=0
+
+        local rx_mbps tx_mbps
+        rx_mbps="$(awk "BEGIN {printf \"%.2f\", ((${cur_rx_bytes} - ${prev_rx_bytes}) * 8) / 1000000}")"
+        tx_mbps="$(awk "BEGIN {printf \"%.2f\", ((${cur_tx_bytes} - ${prev_tx_bytes}) * 8) / 1000000}")"
+
+        prev_rx_pkts="$cur_rx_pkts"
+        prev_rx_bytes="$cur_rx_bytes"
+        prev_tx_bytes="$cur_tx_bytes"
+        prev_drop="$drop_udp"
+
+        pps_history+=("$pps")
+        drop_history+=("$dpps")
+        [[ ${#pps_history[@]} -gt 36 ]] && pps_history=("${pps_history[@]:1}")
+        [[ ${#drop_history[@]} -gt 36 ]] && drop_history=("${drop_history[@]:1}")
+
+        local max_pps=10
+        for v in "${pps_history[@]}"; do [[ $v -gt $max_pps ]] && max_pps=$v; done
+        local max_drop=10
+        for v in "${drop_history[@]}"; do [[ $v -gt $max_drop ]] && max_drop=$v; done
+
+        local pps_spark="" drop_spark=""
+        for v in "${pps_history[@]}"; do pps_spark+="$(spark_char "$v" "$max_pps")"; done
+        for v in "${drop_history[@]}"; do drop_spark+="$(spark_char "$v" "$max_drop")"; done
+
+        local xdp_state="${RED}○ DETACHED${NC}"
+        ip link show "$iface" 2>/dev/null | grep -q "xdp" && xdp_state="${MINT}● ACTIVE (XDP)${NC}"
+
+        clear
+        echo -e ""
+        echo -e " ${C1}◆ ARIXSHIELD LITE${NC} ${DARK}│${NC} ${WHITE}DDoS Mitigator & Live Traffic Graph${NC} ${DARK}│${NC} ${GRAY}Ctrl+C to exit${NC}"
+        echo -e " ${DARK}╭─────────────────────────────────────────────────────────────────────────────╮${NC}"
+        printf " ${DARK}│${NC}  ${GRAY}Interface :${NC} ${WHITE}%-14s${NC} ${GRAY}Status :${NC} %-26b ${GRAY}Limit:${NC} ${C2}%s pps${NC}  ${DARK}│${NC}\n" "$iface" "$xdp_state" "${UDP_PPS_LIMIT:-1500}"
+        printf " ${DARK}│${NC}  ${GRAY}RX Rate   :${NC} ${MINT}%-10s Mbps${NC} ${GRAY}TX Rate:${NC} ${C2}%-10s Mbps${NC} ${GRAY}PPS:${NC} ${WHITE}%-10s${NC} ${DARK}│${NC}\n" "$rx_mbps" "$tx_mbps" "$pps"
+        echo -e " ${DARK}╰─────────────────────────────────────────────────────────────────────────────╯${NC}"
+        echo -e ""
+        echo -e " ${DARK}╭──${NC} ${C1}📊 LIVE PACKET & MITIGATION GRAPHS${NC} ${DARK}───────────────────────────────────────╮${NC}"
+        printf " ${DARK}│${NC}  ${GRAY}RX PPS Trend  :${NC} ${MINT}%-36s${NC} ${GRAY}(peak: %s/s)${NC}\n" "$pps_spark" "$max_pps"
+        printf " ${DARK}│${NC}  ${GRAY}UDP Drop Trend:${NC} ${RED}%-36s${NC} ${GRAY}(peak: %s/s)${NC}\n" "$drop_spark" "$max_drop"
+        echo -e " ${DARK}├─────────────────────────────────────────────────────────────────────────────┤${NC}"
+
+        local bar_max=$((total_drop > 0 ? total_drop : 1))
+        printf " ${DARK}│${NC}  ${GRAY}UDP Floods    :${NC} "; draw_bar "$drop_udp" "$bar_max" 28 "$C1"; printf " ${WHITE}%10s pkts${NC}\n" "$drop_udp"
+        printf " ${DARK}│${NC}  ${GRAY}SYN / Invalid :${NC} "; draw_bar "$drop_syn" "$bar_max" 28 "$C2"; printf " ${WHITE}%10s pkts${NC}\n" "$drop_syn"
+        printf " ${DARK}│${NC}  ${GRAY}ICMP Floods   :${NC} "; draw_bar "$drop_icmp" "$bar_max" 28 "$MINT"; printf " ${WHITE}%10s pkts${NC}\n" "$drop_icmp"
+        printf " ${DARK}│${NC}  ${GRAY}ACL Blacklist :${NC} "; draw_bar "$drop_bl" "$bar_max" 28 "$RED"; printf " ${WHITE}%10s pkts${NC}\n" "$drop_bl"
+        printf " ${DARK}│${NC}  ${GRAY}Total Mitig.  :${NC} ${RED}%-12s${NC} ${GRAY}Passed:${NC} ${MINT}%-12s${NC} ${GRAY}Total:${NC} ${WHITE}%s${NC}\n" "$total_drop" "$passed_pkts" "$total_pkts"
+        echo -e " ${DARK}╰─────────────────────────────────────────────────────────────────────────────╯${NC}"
+    done
+}
+
+cmd_acl() {
+    local action="$1" ip="$2"
+    local val="0x01"
+    [[ "$action" == "blacklist" ]] && val="0x02"
+    if [[ "$action" == "unblock" ]]; then
+        bpftool map delete pinned "${PIN_DIR}/acl_map" key $(ip_to_hex_le "$ip") 2>/dev/null || true
+        echo -e "${C2}● Removed ${ip} from ArixShield ACL.${NC}"
+    else
+        bpftool map update pinned "${PIN_DIR}/acl_map" key $(ip_to_hex_le "$ip") value "$val"
+        echo -e "${MINT}✔ Added ${ip} to ArixShield ${action}.${NC}"
+    fi
+}
+
+case "${1:-status}" in
+    attach|start)   cmd_attach ;;
+    detach|stop)    cmd_detach ;;
+    monitor|graph)  cmd_monitor ;;
+    reload)         apply_config_maps; echo -e "${MINT}✔ Reloaded ArixShield Lite config maps.${NC}" ;;
+    whitelist)      cmd_acl whitelist "${2:?Usage: arixshield whitelist <ip>}" ;;
+    blacklist)      cmd_acl blacklist "${2:?Usage: arixshield blacklist <ip>}" ;;
+    unblock)        cmd_acl unblock "${2:?Usage: arixshield unblock <ip>}" ;;
+    status|*)
+        iface="$(detect_iface)"
+        echo -e "${C1}◆ ArixShield Lite${NC} | Interface: ${WHITE}${iface}${NC}"
+        ip link show "$iface" | grep -E "mtu|xdp" || true
+        ;;
+esac
