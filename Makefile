@@ -19,8 +19,12 @@ $(BPF_OBJ): $(BPF_SRC) | $(BUILD_DIR)
 
 install: all
 	install -d /opt/arixshield-lite/build /etc/arixshield-lite
-	install -m 644 $(BPF_OBJ) /opt/arixshield-lite/build/arixshield_xdp.o
-	install -m 644 config/arixshield.conf /etc/arixshield-lite/arixshield.conf
+	@if [ "$$(realpath $(BPF_OBJ))" != "$$(realpath /opt/arixshield-lite/build/arixshield_xdp.o 2>/dev/null || echo '')" ]; then \
+		install -m 644 $(BPF_OBJ) /opt/arixshield-lite/build/arixshield_xdp.o; \
+	fi
+	@if [ ! -f /etc/arixshield-lite/arixshield.conf ]; then \
+		install -m 644 config/arixshield.conf /etc/arixshield-lite/arixshield.conf; \
+	fi
 	install -m 755 scripts/arixshield.sh /usr/local/bin/arixshield
 
 clean:

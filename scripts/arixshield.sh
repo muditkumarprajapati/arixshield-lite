@@ -148,7 +148,7 @@ read_stat_idx() {
     if command -v bpftool &>/dev/null && [[ -e "${PIN_DIR}/stats_map" ]]; then
         local key_hex
         key_hex="$(u32_to_hex_le "$idx")"
-        bpftool map lookup pinned "${PIN_DIR}/stats_map" key $key_hex 2>/dev/null \
+        bpftool -j map lookup pinned "${PIN_DIR}/stats_map" key $key_hex 2>/dev/null \
             | grep -oE '"value":[[:space:]]*[0-9]+' | awk -F: '{s+=$2} END{print s+0}' || echo 0
     else
         echo 0
