@@ -7,10 +7,17 @@
 #include <linux/ip.h>
 #include <linux/udp.h>
 #include <linux/tcp.h>
-#include <linux/icmp.h>
 #include <linux/in.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
+
+// Minimal 8-byte ICMP header to avoid pulling userspace <sys/socket.h> / <gnu/stubs-32.h>
+struct icmphdr_min {
+    __u8 type;
+    __u8 code;
+    __sum16 checksum;
+    __u32 un;
+};
 
 #define MAX_TRACKED_IPS 65536
 #define NS_PER_SEC      1000000000ULL
@@ -267,7 +274,7 @@ int arixshield_xdp_filter(struct xdp_md *ctx) {
     }
     // 4. ICMP Flood Limiter
     else if (ip->protocol == IPPROTO_ICMP) {
-        struct icmphdr *icmp = l4;
+        struct icmphdr_min *icmp = l4;
         if ((void *)(icmp + 1) > data_end) {
             inc_stat(STAT_DROPPED_MALFORMED);
             return auto_mitigate ? XDP_DROP : XDP_PASS;
