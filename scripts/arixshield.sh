@@ -245,8 +245,8 @@ cmd_monitor() {
         echo -e ""
         echo -e " ${C1}◆ ARIXSHIELD LITE${NC} ${DARK}│${NC} ${WHITE}DDoS Mitigator & Live Traffic Graph${NC} ${DARK}│${NC} ${GRAY}Ctrl+C to exit${NC}"
         echo -e " ${DARK}╭─────────────────────────────────────────────────────────────────────────────╮${NC}"
-        printf " ${DARK}│${NC}  ${GRAY}Interface :${NC} ${WHITE}%-14s${NC} ${GRAY}Status :${NC} %-26b ${GRAY}Auto:${NC} %-15b ${DARK}│${NC}\n" "$iface" "$xdp_state" "$auto_state"
-        printf " ${DARK}│${NC}  ${GRAY}RX Rate   :${NC} ${MINT}%-10s Mbps${NC} ${GRAY}TX Rate:${NC} ${C2}%-10s Mbps${NC} ${GRAY}PPS:${NC} ${WHITE}%-10s${NC} ${DARK}│${NC}\n" "$rx_mbps" "$tx_mbps" "$pps"
+        printf " ${DARK}│${NC}  ${GRAY}Interface :${NC} ${WHITE}%-12s${NC} ${GRAY}Status :${NC} %b  ${GRAY}Auto:${NC} %b\n" "$iface" "$xdp_state" "$auto_state"
+        printf " ${DARK}│${NC}  ${GRAY}RX Rate   :${NC} ${MINT}%-7s Mbps${NC} ${GRAY}TX Rate:${NC} ${C2}%-7s Mbps${NC} ${GRAY}PPS:${NC} ${WHITE}%-10s${NC}\n" "$rx_mbps" "$tx_mbps" "$pps"
         echo -e " ${DARK}╰─────────────────────────────────────────────────────────────────────────────╯${NC}"
         echo -e ""
         echo -e " ${DARK}╭──${NC} ${C1}📊 LIVE PACKET & MITIGATION GRAPHS${NC} ${DARK}───────────────────────────────────────╮${NC}"
@@ -306,6 +306,25 @@ cmd_auto_mitigate() {
     esac
 }
 
+cmd_help() {
+    echo -e ""
+    echo -e " ${C1}◆ ARIXSHIELD LITE${NC} ${DARK}│${NC} ${WHITE}XDP / eBPF DDoS Mitigator & UDP Filter${NC}"
+    echo -e " ${DARK}─────────────────────────────────────────────────────────────────────────────${NC}"
+    echo -e "  ${WHITE}Usage:${NC} ${C2}arixshield <command> [args]${NC}"
+    echo -e ""
+    echo -e "  ${C1}monitor${NC} | ${C1}graph${NC}           Open live RX/TX Mbps, PPS & mitigation graphs"
+    echo -e "  ${C1}status${NC}                    Show XDP attachment status on primary NIC"
+    echo -e "  ${C1}attach${NC} | ${C1}start${NC}            Attach XDP eBPF filter to primary NIC"
+    echo -e "  ${C1}detach${NC} | ${C1}stop${NC}             Detach XDP filter from primary NIC"
+    echo -e "  ${C1}auto-mitigate${NC} ${C2}<on|off>${NC}    Enable XDP_DROP auto-mitigation or monitor-only mode"
+    echo -e "  ${C1}reload${NC}                    Hot-reload /etc/arixshield-lite/arixshield.conf"
+    echo -e "  ${C1}whitelist${NC} ${C2}<ip>${NC}            Always allow IPv4 address (XDP_PASS)"
+    echo -e "  ${C1}blacklist${NC} ${C2}<ip>${NC}            Drop IPv4 address at NIC driver level (XDP_DROP)"
+    echo -e "  ${C1}unblock${NC} ${C2}<ip>${NC}              Remove IPv4 address from eBPF ACL map"
+    echo -e "  ${C1}help${NC}                      Show this help message"
+    echo -e ""
+}
+
 case "${1:-status}" in
     attach|start)   cmd_attach ;;
     detach|stop)    cmd_detach ;;
@@ -315,6 +334,7 @@ case "${1:-status}" in
     whitelist)      cmd_acl whitelist "${2:?Usage: arixshield whitelist <ip>}" ;;
     blacklist)      cmd_acl blacklist "${2:?Usage: arixshield blacklist <ip>}" ;;
     unblock)        cmd_acl unblock "${2:?Usage: arixshield unblock <ip>}" ;;
+    help|-h|--help) cmd_help ;;
     status|*)
         iface="$(detect_iface)"
         echo -e "${C1}◆ ArixShield Lite${NC} | Interface: ${WHITE}${iface}${NC}"
